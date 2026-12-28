@@ -8,10 +8,12 @@ messages; the four sample files are the ones the ODP loader ships
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+from data_pipeline_core.dataquality import DataQualityTransform, InvalidRow, ViolationKind
 from data_pipeline_core.dataquality.numeric_range import NumericRange
 from data_pipeline_core.governance_api.classification import DataClassification
 from data_pipeline_core.governance_api.policies import MaskingPolicy, MaskingStrategy
@@ -284,6 +286,119 @@ def test_reads_allowed_values():
     )
 
     assert file.schema.fields == [SchemaField("status", "STRING", allowed=("A", "I", "C"))]
+
+
+# Blank and repeated allowed values (#293), the same table as Java's allowedMatrix().
+# U+0085 is a value in both languages. The no-break spaces are blank, but Java's isBlank()
+# does not say so: it refuses them after the first pass, with the shorter message.
+_NEL, _NBSP, _FIGURE, _NARROW = "\x85", "\u00a0", "\u2007", "\u202f"
+_NOT_A_STRING = (
+    "must be a non-blank string (quote it if YAML reads it as another type, e.g. 'on' or 'no')"
+)
+_BLANK = "must be a non-blank string"
+
+ALLOWED_MATRIX = [
+    # name, allowed, index of the refused entry (None: accepted), message
+    ("distinct values", ["A", "I", "C"], None, None),
+    ("a repeat", ["A", "I", "A"], 2, "duplicate value 'A'"),
+    ("empty", [""], 0, _NOT_A_STRING),
+    ("space", [" "], 0, _NOT_A_STRING),
+    ("next line", [_NEL], None, None),
+    ("no-break space", [_NBSP], 0, _BLANK),
+    ("narrow no-break space", [_NARROW], 0, _BLANK),
+    ("next line inside a value", ["A" + _NEL], None, None),
+    ("figure space", [_FIGURE], 0, _BLANK),
+    ("next line after a value", ["A", _NEL], None, None),
+    ("padded next line", [" " + _NEL + " "], None, None),
+    ("repeated next line", [_NEL, _NEL], 1, f"duplicate value '{_NEL}'"),
+    ("no-break space and space in one value", [_NBSP + " "], 0, _BLANK),
+    ("repeated no-break space", [_NBSP, _NBSP], 0, _BLANK),
+    ("a repeat before a no-break space", ["A", "A", _NBSP], 1, "duplicate value 'A'"),
+    ("a number after a no-break space", [_NBSP, 1], 1, _NOT_A_STRING),
+    ("a space after a no-break space", [_NBSP, " "], 1, _NOT_A_STRING),
+    ("a number", ["A", 1], 1, _NOT_A_STRING),
+    ("a no-break space before a repeat", [_NBSP, "A", "A"], 0, _BLANK),
+    ("a repeat before a space", ["A", "A", " "], 2, _NOT_A_STRING),
+]
+
+
+def _document(fmt, allowed):
+    """One STRING field with these allowed values. json.dumps escapes them, which YAML reads too."""
+    values = json.dumps(allowed)
+    if fmt == "json":
+        return (
+            '{"entity": "accounts", "headers": ["status"], "fields":'
+            f' [{{"name": "status", "type": "STRING", "allowed": {values}}}]}}'
+        )
+    return (
+        "entity: accounts\nheaders: [status]\n"
+        f"fields:\n  - name: status\n    type: STRING\n    allowed: {values}\n"
+    )
+
+
+@pytest.mark.parametrize("fmt", ["yaml", "json"])
+@pytest.mark.parametrize(
+    "allowed, index, message",
+    [case[1:] for case in ALLOWED_MATRIX],
+    ids=[case[0] for case in ALLOWED_MATRIX],
+)
+def test_allowed_matrix(allowed, index, message, fmt):
+    text = _document(fmt, allowed)
+    if index is None:
+        [field] = parse_entity_schema(text, "s." + fmt).schema.fields
+        assert field.allowed == tuple(allowed)
+        return
+    with pytest.raises(SchemaFileError) as raised:
+        parse_entity_schema(text, "s." + fmt)
+    assert str(raised.value) == f"s.{fmt}: fields[0].allowed[{index}]: {message}"
+
+
+def test_allowed_matrix_documents_hold_no_raw_next_line():
+    # Both YAML readers fold a raw U+0085 as a line break, so a raw one would test nothing.
+    for _, allowed, _, _ in ALLOWED_MATRIX:
+        for fmt in ("yaml", "json"):
+            assert _NEL not in _document(fmt, allowed)
+
+
+@pytest.mark.parametrize("fmt", ["yaml", "json"])
+def test_listed_next_line_reaches_the_row_check(fmt):
+    def validate(allowed):
+        schema = parse_entity_schema(_document(fmt, allowed), "s." + fmt).schema
+        return DataQualityTransform(schema, lambda row: row).validate({"status": _NEL})
+
+    assert validate(["A", _NEL]).is_valid()
+    unlisted = validate(["A"])
+    assert isinstance(unlisted, InvalidRow)
+    assert [v.violation_kind for v in unlisted.violations] == [ViolationKind.NOT_ALLOWED]
+
+
+def test_direct_allowed_blank_rule_is_unchanged():
+    assert SchemaField("s", "STRING", allowed=(_NEL,)).allowed == (_NEL,)
+    for blank in (_NBSP, _FIGURE, _NARROW):
+        with pytest.raises(ValueError, match="^allowed values must not be blank$"):
+            SchemaField("s", "STRING", allowed=(blank,))
+    with pytest.raises(ValueError, match="^duplicate allowed value 'A'$"):
+        SchemaField("s", "STRING", allowed=("A", "A", _NBSP))
+
+
+def test_next_line_in_headers_and_primary_key_is_still_refused():
+    # Java refuses both too, as naming no field: its isBlank() does not count U+0085.
+    fields = "fields: [{name: a, type: STRING}]\n"
+    for text, at in (
+        ('entity: e\nheaders: ["\\u0085"]\n' + fields, "headers[0]"),
+        ('entity: e\nheaders: [a]\nprimary_key: ["\\u0085"]\n' + fields, "primary_key[0]"),
+    ):
+        with pytest.raises(SchemaFileError) as raised:
+            parse_entity_schema(text, "s.yaml")
+        assert str(raised.value) == f"s.yaml: {at}: {_NOT_A_STRING}"
+
+
+def test_loads_next_line_from_a_store():
+    uri = "gs://schemas/accounts.schema.yaml"
+    store = _OneObjectStore(uri, _document("yaml", ["A", _NEL]))
+
+    [field] = load_entity_schema(uri, store).schema.fields
+    assert field.allowed == ("A", _NEL)
 
 
 @pytest.mark.parametrize("name, text, message", INVALID, ids=[case[0] for case in INVALID])

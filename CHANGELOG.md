@@ -4,6 +4,12 @@ All notable changes to the Culvert data pipeline framework. See [DEV_PROCESS.md]
 
 ## [Unreleased]
 
+### Fixed
+- **An entity schema file's `allowed` list reads the same in Python as in Java** (#293). Python now
+  accepts a listed U+0085 (next line), which Java already did, and refuses the same entry with the
+  same message as Java when the list holds one or a no-break space (U+00A0, U+2007, U+202F),
+  including when it also has other errors. No list that was accepted is now refused. Java, `headers` and `primary_key` are unchanged.
+
 ## [0.6.2] — 2026-11-16
 
 A patch release for one fix. Nothing is breaking, and no library is new.

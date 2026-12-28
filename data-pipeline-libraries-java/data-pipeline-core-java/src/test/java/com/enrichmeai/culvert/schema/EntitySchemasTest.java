@@ -2,14 +2,21 @@ package com.enrichmeai.culvert.schema;
 
 import com.enrichmeai.culvert.contracts.BlobMetadata;
 import com.enrichmeai.culvert.contracts.BlobStore;
+import com.enrichmeai.culvert.dataquality.DataQualityTransform;
+import com.enrichmeai.culvert.dataquality.FieldViolation;
 import com.enrichmeai.culvert.dataquality.NumericRange;
+import com.enrichmeai.culvert.dataquality.ValidationResult;
+import com.enrichmeai.culvert.dataquality.ViolationKind;
 import com.enrichmeai.culvert.governance.DataClassification;
 import com.enrichmeai.culvert.governance.MaskingPolicy;
 import com.enrichmeai.culvert.governance.MaskingStrategy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
 import java.io.InputStream;
@@ -20,7 +27,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -125,6 +135,133 @@ class EntitySchemasTest {
 
         assertThat(file.schema().fields())
                 .containsExactly(SchemaField.nullable("status", "STRING").withAllowed(List.of("A", "I", "C")));
+    }
+
+    private static final String NOT_A_STRING =
+            "must be a non-blank string (quote it if YAML reads it as another type, e.g. 'on' or 'no')";
+    private static final String BLANK = "must be a non-blank string";
+
+    /**
+     * Blank and repeated allowed values (#293), the same table as Python's {@code ALLOWED_MATRIX}: the
+     * list as the document writes it, then the values read, or the refused index and its whole message.
+     * The escapes reach the parser as escapes: both YAML readers fold a raw U+0085 as a line break.
+     */
+    static Stream<Arguments> allowedMatrix() {
+        return Stream.of(
+                accepted("[\"A\", \"I\", \"C\"]", "A", "I", "C"),
+                refused("[\"A\", \"I\", \"A\"]", 2, "duplicate value 'A'"),
+                refused("[\"\"]", 0, NOT_A_STRING),
+                refused("[\" \"]", 0, NOT_A_STRING),
+                accepted("[\"\\u0085\"]", "\u0085"),
+                refused("[\"\\u00a0\"]", 0, BLANK),
+                refused("[\"\\u202f\"]", 0, BLANK),
+                accepted("[\"A\\u0085\"]", "A\u0085"),
+                refused("[\"\\u2007\"]", 0, BLANK),
+                accepted("[\"A\", \"\\u0085\"]", "A", "\u0085"),
+                accepted("[\" \\u0085 \"]", " \u0085 "),
+                refused("[\"\\u0085\", \"\\u0085\"]", 1, "duplicate value '\u0085'"),
+                refused("[\"\\u00a0 \"]", 0, BLANK),
+                refused("[\"\\u00a0\", \"\\u00a0\"]", 0, BLANK),
+                refused("[\"A\", \"A\", \"\\u00a0\"]", 1, "duplicate value 'A'"),
+                refused("[\"\\u00a0\", 1]", 1, NOT_A_STRING),
+                refused("[\"\\u00a0\", \" \"]", 1, NOT_A_STRING),
+                refused("[\"A\", 1]", 1, NOT_A_STRING),
+                refused("[\"\\u00a0\", \"A\", \"A\"]", 0, BLANK),
+                refused("[\"A\", \"A\", \" \"]", 2, NOT_A_STRING));
+    }
+
+    private static Arguments accepted(String allowed, String... values) {
+        return Arguments.of(allowed, List.of(values), null);
+    }
+
+    private static Arguments refused(String allowed, int index, String message) {
+        return Arguments.of(allowed, null, "fields[0].allowed[" + index + "]: " + message);
+    }
+
+    /** One STRING field with these allowed values. */
+    private static String document(String format, String allowed) {
+        return format.equals("json")
+                ? "{\"entity\": \"accounts\", \"headers\": [\"status\"], \"fields\":"
+                        + " [{\"name\": \"status\", \"type\": \"STRING\", \"allowed\": " + allowed + "}]}"
+                : "entity: accounts\nheaders: [status]\n"
+                        + "fields:\n  - name: status\n    type: STRING\n    allowed: " + allowed + "\n";
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allowedMatrix")
+    void allowedMatrix(String allowed, List<String> values, String message) {
+        for (String format : List.of("yaml", "json")) {
+            String text = document(format, allowed);
+            if (values != null) {
+                assertThat(EntitySchemas.parse(text, "s." + format).schema().fields())
+                        .containsExactly(SchemaField.nullable("status", "STRING").withAllowed(values));
+            } else {
+                assertThatThrownBy(() -> EntitySchemas.parse(text, "s." + format))
+                        .isInstanceOf(SchemaFileException.class)
+                        .hasMessage("s." + format + ": " + message);
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allowedMatrix")
+    void allowedMatrixDocumentsHoldNoRawNextLine(String allowed) {
+        assertThat(document("yaml", allowed) + document("json", allowed)).doesNotContain("\u0085");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"yaml", "json"})
+    void listedNextLineReachesTheRowCheck(String format) {
+        assertThat(validateNextLine(format, "[\"A\", \"\\u0085\"]").isValid()).isTrue();
+
+        ValidationResult<Map<String, Object>> unlisted = validateNextLine(format, "[\"A\"]");
+        assertThat(unlisted).isInstanceOf(ValidationResult.InvalidRow.class);
+        assertThat(((ValidationResult.InvalidRow<Map<String, Object>>) unlisted).violations())
+                .extracting(FieldViolation::violationKind).containsExactly(ViolationKind.NOT_ALLOWED);
+    }
+
+    private static ValidationResult<Map<String, Object>> validateNextLine(String format, String allowed) {
+        EntitySchema schema = EntitySchemas.parse(document(format, allowed), "s." + format).schema();
+        return new DataQualityTransform<Map<String, Object>>(schema, Function.identity())
+                .validate(Map.of("status", "\u0085"));
+    }
+
+    @Test
+    void directAllowedBlankRuleIsUnchanged() {
+        SchemaField field = SchemaField.nullable("s", "STRING");
+
+        assertThat(field.withAllowed(List.of("\u0085")).allowed()).contains(List.of("\u0085"));
+        for (String blank : List.of("\u00a0", "\u2007", "\u202f")) {
+            assertThatThrownBy(() -> field.withAllowed(List.of(blank)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("allowed values must not be blank");
+        }
+        assertThatThrownBy(() -> field.withAllowed(List.of("A", "A", "\u00a0")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("duplicate allowed value 'A'");
+    }
+
+    @Test
+    void nextLineInHeadersAndPrimaryKeyIsStillRefused() {
+        // Python refuses both too, as blank: its strip() counts U+0085 as whitespace.
+        String fields = "fields: [{name: a, type: STRING}]\n";
+
+        assertThatThrownBy(() -> EntitySchemas.parse("entity: e\nheaders: [\"\\u0085\"]\n" + fields, "s.yaml"))
+                .isInstanceOf(SchemaFileException.class)
+                .hasMessage("s.yaml: headers[0]: header '\u0085' names no field");
+        assertThatThrownBy(() -> EntitySchemas.parse(
+                "entity: e\nheaders: [a]\nprimary_key: [\"\\u0085\"]\n" + fields, "s.yaml"))
+                .isInstanceOf(SchemaFileException.class)
+                .hasMessage("s.yaml: primary_key[0]: '\u0085' names no field");
+    }
+
+    @Test
+    void loadsNextLineFromAStore() {
+        String uri = "gs://schemas/accounts.schema.yaml";
+        BlobStore store = new OneObjectStore(uri, document("yaml", "[\"A\", \"\\u0085\"]"));
+
+        assertThat(EntitySchemas.load(uri, store).schema().fields())
+                .containsExactly(SchemaField.nullable("status", "STRING").withAllowed(List.of("A", "\u0085")));
     }
 
     /** Each invalid file and the start of its message, after "s.yaml: ". */
