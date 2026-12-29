@@ -81,6 +81,13 @@ _MASKING_KEYS = {"strategy", "replacement", "salt"}
 _RANGE_KEYS = {"min", "max"}
 _ENVELOPE_KEYS = {"system_id", "csv_header_row"}
 
+_NOT_A_STRING = (
+    "must be a non-blank string (quote it if YAML reads it as another type, e.g. 'on' or 'no')"
+)
+# What str.isspace() counts as whitespace and Java's String.isBlank() does not: next line (a value
+# in an allowed list) and the no-break spaces (blank there, but refused in the second pass).
+_NOT_BLANK_TO_JAVA = "\x85\u00a0\u2007\u202f"
+
 
 class SchemaFileError(ValueError):
     """An entity schema file that cannot be read or does not describe a valid layout.
@@ -332,11 +339,20 @@ class _Reader:
             raise self._error(at, f"allowed values are for STRING fields, and '{name}' is {type_}")
         if not isinstance(value, list) or not value:
             raise self._error(at, "must be a non-empty list of values")
-        values = self._string_list(value, at)
-        for i, text in enumerate(values):
-            if text in values[:i]:
+        # Two passes, to refuse the same entry in the same words as Java's EntitySchemas.allowed():
+        # stringList() refuses what String.isBlank() calls blank, then the loop refuses the
+        # no-break spaces and repeats. Not _string_list: its strip() drops U+0085, a value here.
+        for i, item in enumerate(value):
+            if not isinstance(item, str) or all(
+                c.isspace() and c not in _NOT_BLANK_TO_JAVA for c in item
+            ):
+                raise self._error(f"{at}[{i}]", _NOT_A_STRING)
+        for i, text in enumerate(value):
+            if all(c.isspace() and c != "\x85" for c in text):
+                raise self._error(f"{at}[{i}]", "must be a non-blank string")
+            if text in value[:i]:
                 raise self._error(f"{at}[{i}]", f"duplicate value '{text}'")
-        return tuple(values)
+        return tuple(value)
 
     def _envelope(self, value: Any) -> EnvelopeSettings:
         if value is None:
@@ -401,11 +417,7 @@ class _Reader:
         out: List[str] = []
         for i, item in enumerate(value):
             if not isinstance(item, str) or not item.strip():
-                raise self._error(
-                    f"{at}[{i}]",
-                    "must be a non-blank string (quote it if YAML reads it as"
-                    " another type, e.g. 'on' or 'no')",
-                )
+                raise self._error(f"{at}[{i}]", _NOT_A_STRING)
             out.append(item)
         return out
 
