@@ -4,11 +4,22 @@ All notable changes to the Culvert data pipeline framework. See [DEV_PROCESS.md]
 
 ## [Unreleased]
 
+### Breaking
+- **Java refuses an entity schema file with a blank name** (#300), as Python already did. An
+  `entity`, field name, header or primary key made only of whitespace is blank, and for Java that
+  now includes U+0085 (next line) and the no-break spaces (U+00A0, U+2007, U+202F). Such a file
+  used to load, or failed with "names no field". It is now refused with Python's message. To fix
+  it, give the entry a visible name: see [MIGRATION.md](MIGRATION.md). A blank `type` or
+  `masking.strategy` of these characters was already refused and now says "must not be blank".
+  Names that hold any non-whitespace character are unaffected, and so are `allowed` lists. Python
+  is unchanged.
+
 ### Fixed
 - **An entity schema file's `allowed` list reads the same in Python as in Java** (#293). Python now
   accepts a listed U+0085 (next line), which Java already did, and refuses the same entry with the
   same message as Java when the list holds one or a no-break space (U+00A0, U+2007, U+202F),
-  including when it also has other errors. No list that was accepted is now refused. Java, `headers` and `primary_key` are unchanged.
+  including when it also has other errors. No list that was accepted is now refused. Java's reading of
+  `allowed` is unchanged.
 
 ## [0.6.2] — 2026-11-16
 

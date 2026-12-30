@@ -24,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Reads an entity schema file: one entity's layout as YAML (JSON is accepted too), so a product
@@ -174,7 +175,7 @@ public final class EntitySchemas {
             String version = top.containsKey("version") ? scalarString(top.get("version"), "version") : "1";
             Optional<String> description = optionalString(top, "description", "description");
 
-            List<String> headers = stringList(require(top, "headers", "headers"), "headers");
+            List<String> headers = stringList(require(top, "headers", "headers"), "headers", Reader::blankName);
             if (headers.isEmpty()) {
                 throw error("headers", "must list at least one header");
             }
@@ -199,7 +200,7 @@ public final class EntitySchemas {
             }
 
             List<String> primaryKey = top.containsKey("primary_key")
-                    ? stringList(top.get("primary_key"), "primary_key") : List.of();
+                    ? stringList(top.get("primary_key"), "primary_key", Reader::blankName) : List.of();
             for (int i = 0; i < primaryKey.size(); i++) {
                 if (!fieldNames.contains(primaryKey.get(i))) {
                     throw error("primary_key[" + i + "]", "'" + primaryKey.get(i) + "' names no field");
@@ -314,7 +315,8 @@ public final class EntitySchemas {
             if (!(value instanceof List<?> list) || list.isEmpty()) {
                 throw error(at, "must be a non-empty list of values");
             }
-            List<String> values = stringList(value, at);
+            // Not blankName: U+0085 is a value here, and the loop refuses the no-break spaces (#293).
+            List<String> values = stringList(value, at, String::isBlank);
             for (int i = 0; i < values.size(); i++) {
                 if (values.get(i).codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) {
                     throw error(at + "[" + i + "]", "must be a non-blank string");
@@ -376,7 +378,7 @@ public final class EntitySchemas {
 
         private String requiredString(Map<String, Object> map, String key, String at) {
             String text = scalarString(require(map, key, at), at);
-            if (text.isBlank()) {
+            if (blankName(text)) {
                 throw error(at, "must not be blank");
             }
             return text;
@@ -397,13 +399,23 @@ public final class EntitySchemas {
             throw error(at, "must be a string (quote it if YAML reads it as another type, e.g. 1.0)");
         }
 
-        private List<String> stringList(Object value, String at) {
+        /**
+         * Whether a name holds only whitespace, the no-break spaces and U+0085 included, which
+         * {@link String#isBlank()} leaves out. The same characters as Python's
+         * {@code str.isspace()} (#300).
+         */
+        private static boolean blankName(String text) {
+            return text.codePoints().allMatch(
+                    c -> Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85);
+        }
+
+        private List<String> stringList(Object value, String at, Predicate<String> blank) {
             if (!(value instanceof List<?> list)) {
                 throw error(at, "must be a list");
             }
             List<String> out = new ArrayList<>();
             for (int i = 0; i < list.size(); i++) {
-                if (!(list.get(i) instanceof String s) || s.isBlank()) {
+                if (!(list.get(i) instanceof String s) || blank.test(s)) {
                     throw error(at + "[" + i + "]", "must be a non-blank string (quote it if YAML reads it as"
                             + " another type, e.g. 'on' or 'no')");
                 }

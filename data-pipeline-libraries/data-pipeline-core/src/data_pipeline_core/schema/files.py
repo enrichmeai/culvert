@@ -340,8 +340,8 @@ class _Reader:
         if not isinstance(value, list) or not value:
             raise self._error(at, "must be a non-empty list of values")
         # Two passes, to refuse the same entry in the same words as Java's EntitySchemas.allowed():
-        # stringList() refuses what String.isBlank() calls blank, then the loop refuses the
-        # no-break spaces and repeats. Not _string_list: its strip() drops U+0085, a value here.
+        # the first refuses what String.isBlank() calls blank, the second the no-break spaces and
+        # repeats. Not _string_list: that has the rule for names (#300), and U+0085 is a value here.
         for i, item in enumerate(value):
             if not isinstance(item, str) or all(
                 c.isspace() and c not in _NOT_BLANK_TO_JAVA for c in item
