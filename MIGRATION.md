@@ -7,6 +7,36 @@ a minor bump. This file exists so "permitted" never means "unannounced".
 
 ---
 
+## 0.6.2 → next release (unreleased)
+
+**One breaking change**, in Java only: `EntitySchemas` refuses an entity schema
+file that has a blank name (#300). Python already refused it.
+
+### What is refused
+
+An `entity`, a field `name`, a header or a `primary_key` entry made only of
+whitespace. Java already refused ordinary spaces and tabs. It now also counts
+U+0085 (next line) and the no-break spaces U+00A0, U+2007 and U+202F.
+
+The error names the file and the entry:
+
+```
+s.yaml: entity: must not be blank
+s.yaml: headers[0]: must be a non-blank string (quote it if YAML reads it as another type, e.g. 'on' or 'no')
+```
+
+### What to do
+
+Give the entry a visible name. A field's name must match in `fields` and
+`headers`, and in `primary_key` and `partition_key` if they use it. If a table
+was already created with the blank name, its column needs the same rename.
+
+Nothing else changes. Names that hold any non-whitespace character are kept
+exactly as written, and an `allowed` list may still hold U+0085. Code that builds
+a `SchemaField` directly is unaffected.
+
+---
+
 ## 0.1.x → 0.2.0
 
 **One breaking change**, in both languages: `Warehouse.loadFromUri` now takes a

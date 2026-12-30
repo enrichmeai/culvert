@@ -25,6 +25,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -243,16 +244,154 @@ class EntitySchemasTest {
 
     @Test
     void nextLineInHeadersAndPrimaryKeyIsStillRefused() {
-        // Python refuses both too, as blank: its strip() counts U+0085 as whitespace.
+        // A value in an allowed list, but never a name (#300). Python refuses both in the same words.
         String fields = "fields: [{name: a, type: STRING}]\n";
 
         assertThatThrownBy(() -> EntitySchemas.parse("entity: e\nheaders: [\"\\u0085\"]\n" + fields, "s.yaml"))
                 .isInstanceOf(SchemaFileException.class)
-                .hasMessage("s.yaml: headers[0]: header '\u0085' names no field");
+                .hasMessage("s.yaml: headers[0]: " + NOT_A_STRING);
         assertThatThrownBy(() -> EntitySchemas.parse(
                 "entity: e\nheaders: [a]\nprimary_key: [\"\\u0085\"]\n" + fields, "s.yaml"))
                 .isInstanceOf(SchemaFileException.class)
-                .hasMessage("s.yaml: primary_key[0]: '\u0085' names no field");
+                .hasMessage("s.yaml: primary_key[0]: " + NOT_A_STRING);
+    }
+
+    private static final String STATUS = "[\"status\"]";
+    private static final String STATUS_FIELD = "[{\"name\": \"status\", \"type\": \"STRING\"}]";
+    private static final String NOT_BLANK = "must not be blank";
+
+    /**
+     * Blank names (#300), the same numbered table as Python's {@code NAME_MATRIX}: the document's entity,
+     * headers, fields and one more key, then the file read or the whole message. A name is blank when it
+     * holds only whitespace, the no-break spaces and U+0085 included; an allowed list keeps its own rule.
+     */
+    static Stream<Arguments> nameMatrix() {
+        List<Arguments> rows = new ArrayList<>();
+        int n = 1;
+        for (String c : List.of("\\u0085", "\\u00a0", "\\u2007", "\\u202f")) {
+            String name = "\"" + c + "\"";
+            rows.add(refusedName(n++ + " entity " + c, name, STATUS, STATUS_FIELD, "", "entity: " + NOT_BLANK));
+            rows.add(refusedName(n++ + " field and header " + c, "\"e\"", "[" + name + "]", field(name), "",
+                    "headers[0]: " + NOT_A_STRING));
+            rows.add(refusedName(n++ + " field only " + c, "\"e\"", STATUS, field(name), "",
+                    "fields[0].name: " + NOT_BLANK));
+            rows.add(refusedName(n++ + " header only " + c, "\"e\"", "[\"status\", " + name + "]", STATUS_FIELD, "",
+                    "headers[1]: " + NOT_A_STRING));
+            rows.add(refusedName(n++ + " primary key " + c, "\"e\"", STATUS, STATUS_FIELD,
+                    "primary_key: [" + name + "]", "primary_key[0]: " + NOT_A_STRING));
+        }
+        SchemaField status = SchemaField.nullable("status", "STRING");
+        rows.addAll(List.of(
+                refusedName("21 entity of mixed blanks", "\" \\u0085\\u00a0\"", STATUS, STATUS_FIELD, "",
+                        "entity: " + NOT_BLANK),
+                refusedName("22 entity space", "\" \"", STATUS, STATUS_FIELD, "", "entity: " + NOT_BLANK),
+                refusedName("23 entity empty", "\"\"", STATUS, STATUS_FIELD, "", "entity: " + NOT_BLANK),
+                acceptedName("24 entity ending in U+0085", "\"A\\u0085\"", STATUS, STATUS_FIELD, "",
+                        read("A\u0085", "1", null, status)),
+                acceptedName("25 field starting with U+00A0", "\"e\"", "[\"\\u00a0A\"]", field("\"\\u00a0A\""), "",
+                        read("e", "1", null, SchemaField.nullable("\u00a0A", "STRING"))),
+                acceptedName("26 entity U+200B, not whitespace", "\"\\u200b\"", STATUS, STATUS_FIELD, "",
+                        read("\u200b", "1", null, status)),
+                refusedName("27 type", "\"e\"", STATUS, "[{\"name\": \"status\", \"type\": \"\\u0085\"}]", "",
+                        "fields[0].type: " + NOT_BLANK),
+                refusedName("28 masking strategy", "\"e\"", STATUS,
+                        statusWith("\"masking\": {\"strategy\": \"\\u0085\"}"), "",
+                        "fields[0].masking.strategy: " + NOT_BLANK),
+                refusedName("29 partition key", "\"e\"", STATUS, STATUS_FIELD, "partition_key: \"\\u0085\"",
+                        "partition_key: '\u0085' names no field"),
+                acceptedName("30 version", "\"e\"", STATUS, STATUS_FIELD, "version: \"\\u0085\"",
+                        read("e", "\u0085", null, status)),
+                acceptedName("31 description", "\"e\"", STATUS, STATUS_FIELD, "description: \"\\u0085\"",
+                        read("e", "1", "\u0085", status)),
+                refusedName("32 a repeated header before a blank one", "\"e\"",
+                        "[\"status\", \"status\", \"\\u0085\"]", STATUS_FIELD, "", "headers[2]: " + NOT_A_STRING),
+                refusedName("33 a blank header and a blank field", "\"e\"", "[\"\\u0085\"]", field("\"\\u00a0\""), "",
+                        "headers[0]: " + NOT_A_STRING),
+                refusedName("34 an unknown header before a blank key", "\"e\"", "[\"status\", \"x\"]", STATUS_FIELD,
+                        "primary_key: [\"\\u0085\"]", "headers[1]: header 'x' names no field"),
+                acceptedName("35 allowed U+0085", "\"e\"", STATUS, statusWith("\"allowed\": [\"A\", \"\\u0085\"]"), "",
+                        read("e", "1", null, status.withAllowed(List.of("A", "\u0085")))),
+                refusedName("36 allowed U+00A0", "\"e\"", STATUS, statusWith("\"allowed\": [\"A\", \"\\u00a0\"]"), "",
+                        "fields[0].allowed[1]: " + BLANK),
+                refusedName("37 allowed repeat before a space", "\"e\"", STATUS,
+                        statusWith("\"allowed\": [\"A\", \"A\", \" \"]"), "", "fields[0].allowed[2]: " + NOT_A_STRING),
+                refusedName("38 primary key 0", "\"e\"", STATUS, STATUS_FIELD, "primary_key: [0]",
+                        "primary_key[0]: " + NOT_A_STRING),
+                refusedName("39 entity tab", "\"\\u0009\"", STATUS, STATUS_FIELD, "", "entity: " + NOT_BLANK),
+                refusedName("40 field only U+001F", "\"e\"", STATUS, field("\"\\u001f\""), "",
+                        "fields[0].name: " + NOT_BLANK),
+                refusedName("41 header only tab", "\"e\"", "[\"status\", \"\\u0009\"]", STATUS_FIELD, "",
+                        "headers[1]: " + NOT_A_STRING),
+                refusedName("42 primary key U+001F", "\"e\"", STATUS, STATUS_FIELD, "primary_key: [\"\\u001f\"]",
+                        "primary_key[0]: " + NOT_A_STRING),
+                refusedName("43 an unknown key before a blank one", "\"e\"", STATUS, STATUS_FIELD,
+                        "primary_key: [\"x\", \"\\u0085\"]", "primary_key[1]: " + NOT_A_STRING),
+                refusedName("44 two blank fields", "\"e\"", STATUS, "[{\"name\": \"\\u0085\", \"type\": \"STRING\"},"
+                        + " {\"name\": \"\\u0085\", \"type\": \"STRING\"}]", "", "fields[0].name: " + NOT_BLANK),
+                acceptedName("45 field, header and key ending in U+0085", "\"e\"", "[\"A\\u0085\"]",
+                        field("\"A\\u0085\""), "primary_key: [\"A\\u0085\"]",
+                        new EntitySchemaFile(new EntitySchema("e", List.of(SchemaField.nullable("A\u0085", "STRING")),
+                                "1", Optional.empty(), List.of("A\u0085"), Optional.empty()),
+                                List.of("A\u0085"), EnvelopeSettings.defaults()))));
+        return rows.stream();
+    }
+
+    private static String field(String name) {
+        return "[{\"name\": " + name + ", \"type\": \"STRING\"}]";
+    }
+
+    private static String statusWith(String entry) {
+        return "[{\"name\": \"status\", \"type\": \"STRING\", " + entry + "}]";
+    }
+
+    /** The file read for one field, its own header, and no primary key. */
+    private static EntitySchemaFile read(String entity, String version, String description, SchemaField field) {
+        return new EntitySchemaFile(new EntitySchema(entity, List.of(field), version, Optional.ofNullable(description),
+                List.of(), Optional.empty()), List.of(field.name()), EnvelopeSettings.defaults());
+    }
+
+    private static Arguments acceptedName(String name, String entity, String headers, String fields, String more,
+            EntitySchemaFile file) {
+        return Arguments.of(name, namesDocument("yaml", entity, headers, fields, more),
+                namesDocument("json", entity, headers, fields, more), file, null);
+    }
+
+    private static Arguments refusedName(String name, String entity, String headers, String fields, String more,
+            String message) {
+        return Arguments.of(name, namesDocument("yaml", entity, headers, fields, more),
+                namesDocument("json", entity, headers, fields, more), null, message);
+    }
+
+    /** {@code more} is one more top-level entry, as {@code key: value}, or empty. */
+    private static String namesDocument(String format, String entity, String headers, String fields, String more) {
+        if (format.equals("yaml")) {
+            return "entity: " + entity + "\nheaders: " + headers + "\nfields: " + fields + "\n" + more + "\n";
+        }
+        return "{\"entity\": " + entity + ", \"headers\": " + headers + ", \"fields\": " + fields
+                + (more.isEmpty() ? "" : ", \"" + more.replaceFirst(": ", "\": ")) + "}";
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("nameMatrix")
+    void nameMatrix(String name, String yaml, String json, EntitySchemaFile file, String message) {
+        for (String text : List.of(yaml, json)) {
+            assertThat(text).doesNotContain("\u0085");   // the parser would fold a raw one, testing nothing
+            if (file != null) {
+                assertThat(EntitySchemas.parse(text, "s.yaml")).isEqualTo(file);
+            } else {
+                assertThatThrownBy(() -> EntitySchemas.parse(text, "s.yaml"))
+                        .isInstanceOf(SchemaFileException.class)
+                        .hasMessage("s.yaml: " + message);
+            }
+        }
+    }
+
+    @Test
+    void refusesARawNoBreakSpaceAsAName() {   // case 46: unquoted, so YAML only
+        assertThatThrownBy(() -> EntitySchemas.parse(
+                "entity: \u00a0\nheaders: [a]\nfields: [{name: a, type: STRING}]\n", "s.yaml"))
+                .isInstanceOf(SchemaFileException.class)
+                .hasMessage("s.yaml: entity: must not be blank");
     }
 
     @Test

@@ -64,6 +64,8 @@ envelope:                        # optional: HDR/TRL settings that differ from t
 | `range` | `{min, max}`, both required, `max >= min`. A numeric value outside it is an `OUT_OF_RANGE` violation. |
 | `allowed` | A non-empty list of distinct, non-blank strings, on a `STRING` field only. An entry of only whitespace is blank, no-break spaces included; U+0085 (next line) is not whitespace, in the list or in a row, so it can be listed: write it as the double-quoted escape `"\u0085"`, because YAML reads a raw one as a line break. Entries are never trimmed. A value that is not exactly one of them is a `NOT_ALLOWED` violation; a blank value (empty or only whitespace) in a field that is not `required` is no value and passes. |
 
+A name is never blank. An `entity`, a field `name`, a header or a `primary_key` entry made only of whitespace is refused, and so is a blank `type` or masking `strategy`. For these, whitespace includes the no-break spaces (U+00A0, U+2007, U+202F) and, unlike in `allowed`, U+0085. A name that also holds any other character is kept exactly as written.
+
 A file is refused, naming the file and the entry (for example `s.yaml: fields[0].allowed[2]: duplicate value 'A'`), when it is not a mapping or not valid YAML, has a key this format does not define, lacks a required entry, names an unknown type, repeats a field, a header or a key, has a header that names no field or a field no header supplies, names a field in `primary_key` or `partition_key` that does not exist, or has an invalid classification, masking strategy, range or list of allowed values.
 
 The violation kinds a row can raise against a schema are `MISSING_REQUIRED`, `TYPE_MISMATCH`, `OUT_OF_RANGE` and `NOT_ALLOWED` (`ViolationKind` in both languages).
